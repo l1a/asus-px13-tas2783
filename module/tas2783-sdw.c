@@ -121,6 +121,7 @@ struct tas2783_prv {
 	 * to 0 dB / +21 dB while PipeWire still thinks its lower volume holds.
 	 */
 	spinlock_t user_state_lock;
+	unsigned int user_state_gen;
 	unsigned int user_ch;
 	bool user_ch_set;
 	unsigned int user_dvc;
@@ -629,13 +630,18 @@ static s32 tas2783_digital_getvol(struct snd_kcontrol *kcontrol,
 	return snd_soc_get_volsw(kcontrol, ucontrol);
 }
 
-static unsigned int tas2783_volsw_raw_val(const struct soc_mixer_control *mc,
-					  long uval)
+static int tas2783_volsw_to_raw(const struct soc_mixer_control *mc,
+				long uval, unsigned int *raw)
 {
-	unsigned int val = mc->invert ? (unsigned int)(mc->max - uval) :
-					(unsigned int)(uval + mc->min);
+	unsigned int val;
 
-	return val << mc->shift;
+	if (uval < 0 || uval > mc->max - mc->min)
+		return -EINVAL;
+
+	val = mc->invert ? (unsigned int)(mc->max - uval) :
+			   (unsigned int)(uval + mc->min);
+	*raw = val << mc->shift;
+	return 0;
 }
 
 static s32 tas2783_digital_putvol(struct snd_kcontrol *kcontrol,
@@ -645,24 +651,27 @@ static s32 tas2783_digital_putvol(struct snd_kcontrol *kcontrol,
 	struct tas2783_prv *tas_dev = snd_soc_component_get_drvdata(component);
 	struct soc_mixer_control *mc =
 		(struct soc_mixer_control *)kcontrol->private_value;
-	s32 ret = snd_soc_put_volsw(kcontrol, ucontrol);
+	unsigned int raw;
+	int ret;
 
 	/*
-	 * snd_soc_put_volsw() returns 1 on change, 0 if unchanged, < 0 on error.
-	 * Compute the raw register value directly from ucontrol instead of reading
-	 * back through regmap, avoiding a race with resume-time cache drops/resets.
+	 * Validate and record the target raw value before writing the codec,
+	 * bumping user_state_gen so any concurrent restore retries instead of
+	 * clobbering this write with a stale snapshot. Keeping user_state_lock
+	 * out of sleeping regmap/pm_runtime paths avoids AB-BA deadlocks with
+	 * sdw_slave_wait_for_init().
 	 */
-	if (ret >= 0) {
-		unsigned int raw = tas2783_volsw_raw_val(mc,
-					ucontrol->value.integer.value[0]);
+	ret = tas2783_volsw_to_raw(mc, ucontrol->value.integer.value[0], &raw);
+	if (ret)
+		return ret;
 
-		spin_lock(&tas_dev->user_state_lock);
-		tas_dev->user_dvc = raw;
-		tas_dev->user_dvc_set = true;
-		spin_unlock(&tas_dev->user_state_lock);
-	}
+	spin_lock(&tas_dev->user_state_lock);
+	tas_dev->user_dvc = raw;
+	tas_dev->user_dvc_set = true;
+	tas_dev->user_state_gen++;
+	spin_unlock(&tas_dev->user_state_lock);
 
-	return ret;
+	return snd_soc_put_volsw(kcontrol, ucontrol);
 }
 
 static s32 tas2783_amp_getvol(struct snd_kcontrol *kcontrol,
@@ -678,20 +687,20 @@ static s32 tas2783_amp_putvol(struct snd_kcontrol *kcontrol,
 	struct tas2783_prv *tas_dev = snd_soc_component_get_drvdata(component);
 	struct soc_mixer_control *mc =
 		(struct soc_mixer_control *)kcontrol->private_value;
-	s32 ret = snd_soc_put_volsw(kcontrol, ucontrol);
+	unsigned int raw;
+	int ret;
 
-	if (ret >= 0) {
-		unsigned int raw = tas2783_volsw_raw_val(mc,
-					ucontrol->value.integer.value[0]) &
-				   TAS2783_AMP_LEVEL_MASK;
+	ret = tas2783_volsw_to_raw(mc, ucontrol->value.integer.value[0], &raw);
+	if (ret)
+		return ret;
 
-		spin_lock(&tas_dev->user_state_lock);
-		tas_dev->user_amp = raw;
-		tas_dev->user_amp_set = true;
-		spin_unlock(&tas_dev->user_state_lock);
-	}
+	spin_lock(&tas_dev->user_state_lock);
+	tas_dev->user_amp = raw & TAS2783_AMP_LEVEL_MASK;
+	tas_dev->user_amp_set = true;
+	tas_dev->user_state_gen++;
+	spin_unlock(&tas_dev->user_state_lock);
 
-	return ret;
+	return snd_soc_put_volsw(kcontrol, ucontrol);
 }
 
 /*
@@ -725,59 +734,71 @@ static int tas2783_ch_put(struct snd_kcontrol *kcontrol,
 	struct tas2783_prv *tas_dev = snd_soc_component_get_drvdata(component);
 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
 	unsigned int item = ucontrol->value.enumerated.item[0];
-	int ret;
 
 	if (item >= e->items)
 		return -EINVAL;
-	ret = snd_soc_put_enum_double(kcontrol, ucontrol);
-	if (ret >= 0) {
-		spin_lock(&tas_dev->user_state_lock);
-		tas_dev->user_ch = snd_soc_enum_item_to_val(e, item);
-		tas_dev->user_ch_set = true;
-		spin_unlock(&tas_dev->user_state_lock);
-	}
-	return ret;
+
+	spin_lock(&tas_dev->user_state_lock);
+	tas_dev->user_ch = snd_soc_enum_item_to_val(e, item);
+	tas_dev->user_ch_set = true;
+	tas_dev->user_state_gen++;
+	spin_unlock(&tas_dev->user_state_lock);
+
+	return snd_soc_put_enum_double(kcontrol, ucontrol);
 }
 
 /* Re-apply what userspace asked for, after init or system resume reset it. */
 static void tas2783_restore_user_state(struct tas2783_prv *tas_dev)
 {
-	unsigned int user_dvc, user_amp, user_ch;
+	unsigned int user_dvc, user_amp, user_ch, gen, cur_gen;
 	bool user_dvc_set, user_amp_set, user_ch_set;
-	int ret;
+	int ret, tries = 0;
 
-	spin_lock(&tas_dev->user_state_lock);
-	user_dvc = tas_dev->user_dvc;
-	user_dvc_set = tas_dev->user_dvc_set;
-	user_amp = tas_dev->user_amp;
-	user_amp_set = tas_dev->user_amp_set;
-	user_ch = tas_dev->user_ch;
-	user_ch_set = tas_dev->user_ch_set;
-	spin_unlock(&tas_dev->user_state_lock);
+	do {
+		spin_lock(&tas_dev->user_state_lock);
+		gen = tas_dev->user_state_gen;
+		user_dvc = tas_dev->user_dvc;
+		user_dvc_set = tas_dev->user_dvc_set;
+		user_amp = tas_dev->user_amp;
+		user_amp_set = tas_dev->user_amp_set;
+		user_ch = tas_dev->user_ch;
+		user_ch_set = tas_dev->user_ch_set;
+		spin_unlock(&tas_dev->user_state_lock);
 
-	if (user_dvc_set) {
-		ret = regmap_write(tas_dev->regmap, TAS2783_DVC_LVL, user_dvc);
-		if (ret)
-			dev_warn(tas_dev->dev, "dvc restore failed: %d\n", ret);
-	}
+		if (user_dvc_set) {
+			ret = regmap_write(tas_dev->regmap, TAS2783_DVC_LVL,
+					   user_dvc);
+			if (ret)
+				dev_warn(tas_dev->dev,
+					 "dvc restore failed: %d\n", ret);
+		}
 
-	if (user_amp_set) {
-		ret = regmap_write_bits(tas_dev->regmap, TAS2783_AMP_LEVEL,
-					TAS2783_AMP_LEVEL_MASK, user_amp);
-		if (ret)
-			dev_warn(tas_dev->dev, "amp level restore failed: %d\n",
-				 ret);
-	}
+		if (user_amp_set) {
+			ret = regmap_write_bits(tas_dev->regmap,
+						TAS2783_AMP_LEVEL,
+						TAS2783_AMP_LEVEL_MASK,
+						user_amp);
+			if (ret)
+				dev_warn(tas_dev->dev,
+					 "amp level restore failed: %d\n", ret);
+		}
 
-	if (user_ch_set) {
-		ret = regmap_write(tas_dev->regmap,
-				   SDW_SDCA_CTL(1, TAS2783_SDCA_ENT_PPU21,
-						SDCA_CTL_UDMPU_CLUSTERINDEX, 0),
-				   user_ch);
-		if (ret)
-			dev_warn(tas_dev->dev, "channel restore failed: %d\n",
-				 ret);
-	}
+		if (user_ch_set) {
+			ret = regmap_write(tas_dev->regmap,
+					   SDW_SDCA_CTL(1,
+							TAS2783_SDCA_ENT_PPU21,
+							SDCA_CTL_UDMPU_CLUSTERINDEX,
+							0),
+					   user_ch);
+			if (ret)
+				dev_warn(tas_dev->dev,
+					 "channel restore failed: %d\n", ret);
+		}
+
+		spin_lock(&tas_dev->user_state_lock);
+		cur_gen = tas_dev->user_state_gen;
+		spin_unlock(&tas_dev->user_state_lock);
+	} while (cur_gen != gen && ++tries < 8);
 }
 
 static const struct snd_kcontrol_new tas2783_snd_controls[] = {
