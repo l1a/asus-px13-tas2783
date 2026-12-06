@@ -24,6 +24,7 @@
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <linux/spinlock.h>
 #include <linux/wait.h>
 #include <linux/soundwire/sdw.h>
 #include <linux/soundwire/sdw_registers.h>
@@ -113,14 +114,19 @@ struct tas2783_prv {
 	struct sdw_slave *sdw_peripheral;
 	struct sdca_function_data *sa_func_data;
 	/*
-	 * Last Channel Playback value written by userspace, re-applied after
-	 * every (re-)initialisation: the resume path drops the regcache and
-	 * replays the init sequence, which puts cluster index 0x01 on every
-	 * amp - both speakers Left - and nothing else restores it when the
-	 * card survives s2idle without a PipeWire restart.
+	 * Last userspace mixer values written to the codec, re-applied after
+	 * every (re-)initialisation or system resume: the resume path drops
+	 * the regcache and replays SW_RESET + init_seq, which puts cluster
+	 * index 0x01 (Left) on every amp and resets digital volume / amp gain
+	 * to 0 dB / +21 dB while PipeWire still thinks its lower volume holds.
 	 */
+	spinlock_t user_state_lock;
 	unsigned int user_ch;
 	bool user_ch_set;
+	unsigned int user_dvc;
+	bool user_dvc_set;
+	unsigned int user_amp;
+	bool user_amp_set;
 	enum sdw_slave_status status;
 	/* calibration */
 	struct mutex calib_lock;
@@ -623,10 +629,40 @@ static s32 tas2783_digital_getvol(struct snd_kcontrol *kcontrol,
 	return snd_soc_get_volsw(kcontrol, ucontrol);
 }
 
+static unsigned int tas2783_volsw_raw_val(const struct soc_mixer_control *mc,
+					  long uval)
+{
+	unsigned int val = mc->invert ? (unsigned int)(mc->max - uval) :
+					(unsigned int)(uval + mc->min);
+
+	return val << mc->shift;
+}
+
 static s32 tas2783_digital_putvol(struct snd_kcontrol *kcontrol,
 				  struct snd_ctl_elem_value *ucontrol)
 {
-	return snd_soc_put_volsw(kcontrol, ucontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tas2783_prv *tas_dev = snd_soc_component_get_drvdata(component);
+	struct soc_mixer_control *mc =
+		(struct soc_mixer_control *)kcontrol->private_value;
+	s32 ret = snd_soc_put_volsw(kcontrol, ucontrol);
+
+	/*
+	 * snd_soc_put_volsw() returns 1 on change, 0 if unchanged, < 0 on error.
+	 * Compute the raw register value directly from ucontrol instead of reading
+	 * back through regmap, avoiding a race with resume-time cache drops/resets.
+	 */
+	if (ret >= 0) {
+		unsigned int raw = tas2783_volsw_raw_val(mc,
+					ucontrol->value.integer.value[0]);
+
+		spin_lock(&tas_dev->user_state_lock);
+		tas_dev->user_dvc = raw;
+		tas_dev->user_dvc_set = true;
+		spin_unlock(&tas_dev->user_state_lock);
+	}
+
+	return ret;
 }
 
 static s32 tas2783_amp_getvol(struct snd_kcontrol *kcontrol,
@@ -638,7 +674,24 @@ static s32 tas2783_amp_getvol(struct snd_kcontrol *kcontrol,
 static s32 tas2783_amp_putvol(struct snd_kcontrol *kcontrol,
 			      struct snd_ctl_elem_value *ucontrol)
 {
-	return snd_soc_put_volsw(kcontrol, ucontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tas2783_prv *tas_dev = snd_soc_component_get_drvdata(component);
+	struct soc_mixer_control *mc =
+		(struct soc_mixer_control *)kcontrol->private_value;
+	s32 ret = snd_soc_put_volsw(kcontrol, ucontrol);
+
+	if (ret >= 0) {
+		unsigned int raw = tas2783_volsw_raw_val(mc,
+					ucontrol->value.integer.value[0]) &
+				   TAS2783_AMP_LEVEL_MASK;
+
+		spin_lock(&tas_dev->user_state_lock);
+		tas_dev->user_amp = raw;
+		tas_dev->user_amp_set = true;
+		spin_unlock(&tas_dev->user_state_lock);
+	}
+
+	return ret;
 }
 
 /*
@@ -672,27 +725,59 @@ static int tas2783_ch_put(struct snd_kcontrol *kcontrol,
 	struct tas2783_prv *tas_dev = snd_soc_component_get_drvdata(component);
 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
 	unsigned int item = ucontrol->value.enumerated.item[0];
+	int ret;
 
 	if (item >= e->items)
 		return -EINVAL;
-	tas_dev->user_ch = snd_soc_enum_item_to_val(e, item);
-	tas_dev->user_ch_set = true;
-	return snd_soc_put_enum_double(kcontrol, ucontrol);
+	ret = snd_soc_put_enum_double(kcontrol, ucontrol);
+	if (ret >= 0) {
+		spin_lock(&tas_dev->user_state_lock);
+		tas_dev->user_ch = snd_soc_enum_item_to_val(e, item);
+		tas_dev->user_ch_set = true;
+		spin_unlock(&tas_dev->user_state_lock);
+	}
+	return ret;
 }
 
-/* Re-apply what userspace asked for, after init has reset it. */
+/* Re-apply what userspace asked for, after init or system resume reset it. */
 static void tas2783_restore_user_state(struct tas2783_prv *tas_dev)
 {
+	unsigned int user_dvc, user_amp, user_ch;
+	bool user_dvc_set, user_amp_set, user_ch_set;
 	int ret;
 
-	if (!tas_dev->user_ch_set)
-		return;
-	ret = regmap_write(tas_dev->regmap,
-			   SDW_SDCA_CTL(1, TAS2783_SDCA_ENT_PPU21,
-					SDCA_CTL_UDMPU_CLUSTERINDEX, 0),
-			   tas_dev->user_ch);
-	if (ret)
-		dev_warn(tas_dev->dev, "channel restore failed: %d\n", ret);
+	spin_lock(&tas_dev->user_state_lock);
+	user_dvc = tas_dev->user_dvc;
+	user_dvc_set = tas_dev->user_dvc_set;
+	user_amp = tas_dev->user_amp;
+	user_amp_set = tas_dev->user_amp_set;
+	user_ch = tas_dev->user_ch;
+	user_ch_set = tas_dev->user_ch_set;
+	spin_unlock(&tas_dev->user_state_lock);
+
+	if (user_dvc_set) {
+		ret = regmap_write(tas_dev->regmap, TAS2783_DVC_LVL, user_dvc);
+		if (ret)
+			dev_warn(tas_dev->dev, "dvc restore failed: %d\n", ret);
+	}
+
+	if (user_amp_set) {
+		ret = regmap_write_bits(tas_dev->regmap, TAS2783_AMP_LEVEL,
+					TAS2783_AMP_LEVEL_MASK, user_amp);
+		if (ret)
+			dev_warn(tas_dev->dev, "amp level restore failed: %d\n",
+				 ret);
+	}
+
+	if (user_ch_set) {
+		ret = regmap_write(tas_dev->regmap,
+				   SDW_SDCA_CTL(1, TAS2783_SDCA_ENT_PPU21,
+						SDCA_CTL_UDMPU_CLUSTERINDEX, 0),
+				   user_ch);
+		if (ret)
+			dev_warn(tas_dev->dev, "channel restore failed: %d\n",
+				 ret);
+	}
 }
 
 static const struct snd_kcontrol_new tas2783_snd_controls[] = {
@@ -1250,8 +1335,28 @@ static s32 tas2783_sdca_dev_resume(struct device *dev)
 	return 0;
 }
 
+static s32 tas2783_sdca_dev_system_resume(struct device *dev)
+{
+	struct tas2783_prv *tas_dev = dev_get_drvdata(dev);
+	s32 ret;
+
+	ret = tas2783_sdca_dev_resume(dev);
+	if (ret)
+		return ret;
+
+	/*
+	 * Belt-and-suspenders: if the amp lost power during s2idle without
+	 * going through UNATTACHED -> tas_io_init(), the clean regcache would
+	 * skip DVC_LVL/AMP_LEVEL/CLUSTERINDEX and leave full gain in hardware.
+	 */
+	if (tas_dev->hw_init)
+		tas2783_restore_user_state(tas_dev);
+
+	return 0;
+}
+
 static const struct dev_pm_ops tas2783_sdca_pm = {
-	SYSTEM_SLEEP_PM_OPS(tas2783_sdca_dev_system_suspend, tas2783_sdca_dev_resume)
+	SYSTEM_SLEEP_PM_OPS(tas2783_sdca_dev_system_suspend, tas2783_sdca_dev_system_resume)
 	RUNTIME_PM_OPS(tas2783_sdca_dev_suspend, tas2783_sdca_dev_resume, NULL)
 };
 
@@ -1537,6 +1642,7 @@ static s32 tas_sdw_probe(struct sdw_slave *peripheral,
 	tas_dev->dev = dev;
 	tas_dev->sdw_peripheral = peripheral;
 	tas_dev->hw_init = false;
+	spin_lock_init(&tas_dev->user_state_lock);
 	mutex_init(&tas_dev->calib_lock);
 	mutex_init(&tas_dev->pde_lock);
 
@@ -1589,4 +1695,5 @@ module_sdw_driver(tas_sdw_driver);
 MODULE_IMPORT_NS("SND_SOC_SDCA");
 MODULE_AUTHOR("Texas Instruments Inc.");
 MODULE_DESCRIPTION("ASoC TAS2783 SoundWire Driver");
+MODULE_VERSION("1.3");
 MODULE_LICENSE("GPL");

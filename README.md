@@ -72,7 +72,7 @@ TI upstreamed a new `tas2783` driver in Linux 7.1. On the ASUS ProArt PX13, thre
 |---|---------|---------|------------------|
 | 1 | **On 7.1:** the machine driver does not tag the card with `spk:tas2783`, so `alsa-ucm-conf` never creates the `Speaker` device. **On 7.2+:** the kernel emits the tag, and `alsa-ucm-conf ≤ 1.2.16.1` ships nothing for `tas2783` (while upstream PR #812's `tas2783.conf` in `1.2.17+` omits stereo channel assignment) | 7.1: "Dummy Output" / `pro-audio` only. 7.2: UCM fails to open (`failed to import hw:1 use case configuration -2`). 7.3+ with stock UCM: mono | Three UCM files in `configs/` + SKU-probed `CardLongName` override + `sof-soundwire_acp-dmic.conf` (`170%` / `+13.8 dB` DMIC boost) |
 | 2 | The stock driver initializes **both** amps with DSP cluster index `0x01` (ASUS ACPI tables carry no usable SDCA/DisCo function data, so the driver falls back to a static init sequence) | Mono from **one** speaker (left amp only) | Patched **DKMS module** (`module/`, rebased on the 7.3 driver) adding `tas2783-N Channel Playback` (`Off` / `Left` / `Right`) + UCM setting `tas2783-1=Left`, `tas2783-2=Right` |
-| 3 | **On 7.1 / 7.2:** `s2idle` drops slaves off the SoundWire bus or wipes the TAS2783 DSP firmware (`error playback without fw download`). **On 7.3+:** upstream landed Andrey Golovko's 3 `tas2783-sdw` `s2idle` fixes, while `rt721-sdca` runtime-suspends ~7 s after probe and fails to resume (`-61`) | Dead/muted audio after sleep, or whole `HiFi` profile dropped when `rt721` fails to resume | `90-px13-rt721-no-autosuspend.rules` keeps `rt721` `control=on` / `active`; `50-px13-soundwire` + `px13-soundwire-recover.sh` runs `POLICY=always` on `< 7.3` and **`POLICY=auto`** on `>= 7.3` (no-op on healthy wake; full stack reload only if a slave fails to re-attach) |
+| 3 | **On 7.1 / 7.2:** `s2idle` drops slaves off the SoundWire bus or wipes the TAS2783 DSP firmware (`error playback without fw download`). **On 7.3+:** upstream landed Andrey Golovko's 3 `tas2783-sdw` `s2idle` fixes, while `rt721-sdca` runtime-suspends ~7 s after probe and fails to resume (`-61`), and amp resets leave `Speaker Volume` / `Amp Volume` at `0 dB` / `+21 dB` until a volume change | Dead/muted audio after sleep, whole `HiFi` profile dropped when `rt721` fails to resume, or full-volume speaker blast on first playback after `s2idle` wake | `90-px13-rt721-no-autosuspend.rules` keeps `rt721` `control=on` / `active`; `50-px13-soundwire` + `px13-soundwire-recover.sh` runs `POLICY=always` on `< 7.3` and **`POLICY=auto`** on `>= 7.3` (no-op on healthy wake; full stack reload only if a slave fails to re-attach); DKMS module restores `Channel Playback`, `Speaker Volume`, and `Amp Volume` across resets/resume |
 
 ---
 
@@ -89,7 +89,7 @@ TI upstreamed a new `tas2783` driver in Linux 7.1. On the ASUS ProArt PX13, thre
 
 | File (repo) | Installed to | Purpose |
 |---|---|---|
-| `module/` | `/usr/src/snd-soc-tas2783-sdw-px13-1.2` (DKMS) | Stock 7.3 `tas2783-sdw` driver (with `s2idle` resume fixes) + `Channel Playback` (`Off`/`Left`/`Right`) control |
+| `module/` | `/usr/src/snd-soc-tas2783-sdw-px13-1.3` (DKMS) | Stock 7.3 `tas2783-sdw` driver (with `s2idle` resume fixes) + `Channel Playback` (`Off`/`Left`/`Right`) control and `Speaker Volume` / `Amp Volume` restoration across resets and system resume |
 | `configs/ucm-card-override.conf.in` | `/usr/share/alsa/ucm2/conf.d/<CardDriver>/<CardLongName>.conf` | Probed per-SKU UCM override (`HN7306EAC`, `HN7306EA`, etc.); unowned by any package so it survives `alsa-ucm` updates |
 | `configs/sof-soundwire_tas2783.conf` | `/usr/share/alsa/ucm2/sof-soundwire/tas2783.conf` | `Speaker` device for UCM `HiFi` profile; sets `tas2783-1 = Left` (`1`) and `tas2783-2 = Right` (`2`) |
 | `configs/codecs_tas2783_init.conf` | `/usr/share/alsa/ucm2/codecs/tas2783/init.conf` | Hardware volume control remap |
@@ -109,6 +109,7 @@ TI upstreamed a new `tas2783` driver in Linux 7.1. On the ASUS ProArt PX13, thre
 - **Andrey Golovko** — upstream Kernel 7.3 `tas2783-sdw` `s2idle` resume fixes.
 - **TI / Niranjan H Y, Baojun Xu, Kevin Lu** — upstream `tas2783-sdw` driver.
 - **jamescutts, dmicheel, DevGrishin, leepaulmann** — SKU `CardLongName` discovery and cross-kernel API testing in [CachyOS/linux-cachyos#737](https://github.com/CachyOS/linux-cachyos/issues/737).
+- **instachocolate, leepaulmann** — post-resume `Speaker Volume` / `Amp Volume` restoration ([ftoleedo/px13-audio-fix#7](https://github.com/ftoleedo/px13-audio-fix/pull/7) and fork commit `fdf8d97`).
 
 ## License
 
