@@ -24,7 +24,7 @@
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
-#include <linux/spinlock.h>
+#include <linux/mutex.h>
 #include <linux/wait.h>
 #include <linux/soundwire/sdw.h>
 #include <linux/soundwire/sdw_registers.h>
@@ -120,8 +120,7 @@ struct tas2783_prv {
 	 * index 0x01 (Left) on every amp and resets digital volume / amp gain
 	 * to 0 dB / +21 dB while PipeWire still thinks its lower volume holds.
 	 */
-	spinlock_t user_state_lock;
-	unsigned int user_state_gen;
+	struct mutex user_state_lock;
 	unsigned int user_ch;
 	bool user_ch_set;
 	unsigned int user_dvc;
@@ -652,26 +651,26 @@ static s32 tas2783_digital_putvol(struct snd_kcontrol *kcontrol,
 	struct soc_mixer_control *mc =
 		(struct soc_mixer_control *)kcontrol->private_value;
 	unsigned int raw;
-	int ret;
+	s32 ret;
 
-	/*
-	 * Validate and record the target raw value before writing the codec,
-	 * bumping user_state_gen so any concurrent restore retries instead of
-	 * clobbering this write with a stale snapshot. Keeping user_state_lock
-	 * out of sleeping regmap/pm_runtime paths avoids AB-BA deadlocks with
-	 * sdw_slave_wait_for_init().
-	 */
 	ret = tas2783_volsw_to_raw(mc, ucontrol->value.integer.value[0], &raw);
 	if (ret)
 		return ret;
 
-	spin_lock(&tas_dev->user_state_lock);
-	tas_dev->user_dvc = raw;
-	tas_dev->user_dvc_set = true;
-	tas_dev->user_state_gen++;
-	spin_unlock(&tas_dev->user_state_lock);
+	/*
+	 * Serialize the codec write + shadow update against
+	 * tas2783_restore_user_state() and only cache values accepted by ALSA.
+	 * regmap-sdw-mbq uses sdw_{read,write}_no_pm() only, so holding
+	 * user_state_lock here cannot deadlock with runtime/system PM.
+	 */
+	guard(mutex)(&tas_dev->user_state_lock);
+	ret = snd_soc_put_volsw(kcontrol, ucontrol);
+	if (ret >= 0) {
+		tas_dev->user_dvc = raw;
+		tas_dev->user_dvc_set = true;
+	}
 
-	return snd_soc_put_volsw(kcontrol, ucontrol);
+	return ret;
 }
 
 static s32 tas2783_amp_getvol(struct snd_kcontrol *kcontrol,
@@ -688,19 +687,20 @@ static s32 tas2783_amp_putvol(struct snd_kcontrol *kcontrol,
 	struct soc_mixer_control *mc =
 		(struct soc_mixer_control *)kcontrol->private_value;
 	unsigned int raw;
-	int ret;
+	s32 ret;
 
 	ret = tas2783_volsw_to_raw(mc, ucontrol->value.integer.value[0], &raw);
 	if (ret)
 		return ret;
 
-	spin_lock(&tas_dev->user_state_lock);
-	tas_dev->user_amp = raw & TAS2783_AMP_LEVEL_MASK;
-	tas_dev->user_amp_set = true;
-	tas_dev->user_state_gen++;
-	spin_unlock(&tas_dev->user_state_lock);
+	guard(mutex)(&tas_dev->user_state_lock);
+	ret = snd_soc_put_volsw(kcontrol, ucontrol);
+	if (ret >= 0) {
+		tas_dev->user_amp = raw & TAS2783_AMP_LEVEL_MASK;
+		tas_dev->user_amp_set = true;
+	}
 
-	return snd_soc_put_volsw(kcontrol, ucontrol);
+	return ret;
 }
 
 /*
@@ -734,71 +734,53 @@ static int tas2783_ch_put(struct snd_kcontrol *kcontrol,
 	struct tas2783_prv *tas_dev = snd_soc_component_get_drvdata(component);
 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
 	unsigned int item = ucontrol->value.enumerated.item[0];
+	int ret;
 
 	if (item >= e->items)
 		return -EINVAL;
 
-	spin_lock(&tas_dev->user_state_lock);
-	tas_dev->user_ch = snd_soc_enum_item_to_val(e, item);
-	tas_dev->user_ch_set = true;
-	tas_dev->user_state_gen++;
-	spin_unlock(&tas_dev->user_state_lock);
+	guard(mutex)(&tas_dev->user_state_lock);
+	ret = snd_soc_put_enum_double(kcontrol, ucontrol);
+	if (ret >= 0) {
+		tas_dev->user_ch = snd_soc_enum_item_to_val(e, item);
+		tas_dev->user_ch_set = true;
+	}
 
-	return snd_soc_put_enum_double(kcontrol, ucontrol);
+	return ret;
 }
 
 /* Re-apply what userspace asked for, after init or system resume reset it. */
 static void tas2783_restore_user_state(struct tas2783_prv *tas_dev)
 {
-	unsigned int user_dvc, user_amp, user_ch, gen, cur_gen;
-	bool user_dvc_set, user_amp_set, user_ch_set;
-	int ret, tries = 0;
+	int ret;
 
-	do {
-		spin_lock(&tas_dev->user_state_lock);
-		gen = tas_dev->user_state_gen;
-		user_dvc = tas_dev->user_dvc;
-		user_dvc_set = tas_dev->user_dvc_set;
-		user_amp = tas_dev->user_amp;
-		user_amp_set = tas_dev->user_amp_set;
-		user_ch = tas_dev->user_ch;
-		user_ch_set = tas_dev->user_ch_set;
-		spin_unlock(&tas_dev->user_state_lock);
+	guard(mutex)(&tas_dev->user_state_lock);
 
-		if (user_dvc_set) {
-			ret = regmap_write(tas_dev->regmap, TAS2783_DVC_LVL,
-					   user_dvc);
-			if (ret)
-				dev_warn(tas_dev->dev,
-					 "dvc restore failed: %d\n", ret);
-		}
+	if (tas_dev->user_dvc_set) {
+		ret = regmap_write(tas_dev->regmap, TAS2783_DVC_LVL,
+				   tas_dev->user_dvc);
+		if (ret)
+			dev_warn(tas_dev->dev, "dvc restore failed: %d\n", ret);
+	}
 
-		if (user_amp_set) {
-			ret = regmap_write_bits(tas_dev->regmap,
-						TAS2783_AMP_LEVEL,
-						TAS2783_AMP_LEVEL_MASK,
-						user_amp);
-			if (ret)
-				dev_warn(tas_dev->dev,
-					 "amp level restore failed: %d\n", ret);
-		}
+	if (tas_dev->user_amp_set) {
+		ret = regmap_write_bits(tas_dev->regmap, TAS2783_AMP_LEVEL,
+					TAS2783_AMP_LEVEL_MASK,
+					tas_dev->user_amp);
+		if (ret)
+			dev_warn(tas_dev->dev, "amp level restore failed: %d\n",
+				 ret);
+	}
 
-		if (user_ch_set) {
-			ret = regmap_write(tas_dev->regmap,
-					   SDW_SDCA_CTL(1,
-							TAS2783_SDCA_ENT_PPU21,
-							SDCA_CTL_UDMPU_CLUSTERINDEX,
-							0),
-					   user_ch);
-			if (ret)
-				dev_warn(tas_dev->dev,
-					 "channel restore failed: %d\n", ret);
-		}
-
-		spin_lock(&tas_dev->user_state_lock);
-		cur_gen = tas_dev->user_state_gen;
-		spin_unlock(&tas_dev->user_state_lock);
-	} while (cur_gen != gen && ++tries < 8);
+	if (tas_dev->user_ch_set) {
+		ret = regmap_write(tas_dev->regmap,
+				   SDW_SDCA_CTL(1, TAS2783_SDCA_ENT_PPU21,
+						SDCA_CTL_UDMPU_CLUSTERINDEX, 0),
+				   tas_dev->user_ch);
+		if (ret)
+			dev_warn(tas_dev->dev, "channel restore failed: %d\n",
+				 ret);
+	}
 }
 
 static const struct snd_kcontrol_new tas2783_snd_controls[] = {
@@ -1663,7 +1645,7 @@ static s32 tas_sdw_probe(struct sdw_slave *peripheral,
 	tas_dev->dev = dev;
 	tas_dev->sdw_peripheral = peripheral;
 	tas_dev->hw_init = false;
-	spin_lock_init(&tas_dev->user_state_lock);
+	mutex_init(&tas_dev->user_state_lock);
 	mutex_init(&tas_dev->calib_lock);
 	mutex_init(&tas_dev->pde_lock);
 
@@ -1689,6 +1671,7 @@ static void tas_sdw_remove(struct sdw_slave *peripheral)
 
 	pm_runtime_disable(tas_dev->dev);
 	tas_remove(tas_dev);
+	mutex_destroy(&tas_dev->user_state_lock);
 	mutex_destroy(&tas_dev->calib_lock);
 	mutex_destroy(&tas_dev->pde_lock);
 	dev_set_drvdata(&peripheral->dev, NULL);
