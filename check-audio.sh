@@ -44,11 +44,19 @@ fi
 # A fresh DKMS build sits in updates/ while the previous module keeps running
 # until a reload or reboot. When both carry the Channel Playback control every
 # other check here passes, so say it explicitly.
-MEM="$(cat /sys/module/snd_soc_tas2783_sdw/srcversion 2>/dev/null)"
-DISK="$(modinfo -k "$(uname -r)" snd_soc_tas2783_sdw -F srcversion 2>/dev/null)"
-if [ -n "$MEM" ] && [ -n "$DISK" ] && [ "$MEM" != "$DISK" ]; then
-  warn "module in memory ($MEM) is not the one on disk ($DISK) - a newer build is installed but not loaded.
+# Fedora kernels omit /sys/module/*/srcversion, so compare MODULE_VERSION first.
+if [ -d /sys/module/snd_soc_tas2783_sdw ]; then
+  MEM_VER="$(cat /sys/module/snd_soc_tas2783_sdw/version 2>/dev/null || true)"
+  DISK_VER="$(modinfo -k "$(uname -r)" snd_soc_tas2783_sdw -F version 2>/dev/null || true)"
+  MEM="$(cat /sys/module/snd_soc_tas2783_sdw/srcversion 2>/dev/null || true)"
+  DISK="$(modinfo -k "$(uname -r)" snd_soc_tas2783_sdw -F srcversion 2>/dev/null || true)"
+  if [ -n "$DISK_VER" ] && [ "$MEM_VER" != "$DISK_VER" ]; then
+    warn "module in memory (${MEM_VER:-unversioned}) is not the one on disk ($DISK_VER) - a newer build is installed but not loaded.
            Reboot, or: sudo /usr/local/lib/px13-soundwire-recover.sh"
+  elif [ -n "$MEM" ] && [ -n "$DISK" ] && [ "$MEM" != "$DISK" ]; then
+    warn "module in memory ($MEM) is not the one on disk ($DISK) - a newer build is installed but not loaded.
+           Reboot, or: sudo /usr/local/lib/px13-soundwire-recover.sh"
+  fi
 fi
 
 # 1b. the jack codec must not be stuck in runtime suspend ----------------------
@@ -88,9 +96,14 @@ elif [ "${AMPS:-0}" -lt 2 ]; then
 else
   # "installed on disk" and "running in memory" are different things: modprobe -r
   # fails while the stack is in use, so a fresh install can sit there unloaded.
-  MEM="$(cat /sys/module/snd_soc_tas2783_sdw/srcversion 2>/dev/null)"
-  DISK="$(modinfo -k "$(uname -r)" snd_soc_tas2783_sdw -F srcversion 2>/dev/null)"
-  if [ -n "$MEM" ] && [ -n "$DISK" ] && [ "$MEM" != "$DISK" ]; then
+  MEM_VER="$(cat /sys/module/snd_soc_tas2783_sdw/version 2>/dev/null || true)"
+  DISK_VER="$(modinfo -k "$(uname -r)" snd_soc_tas2783_sdw -F version 2>/dev/null || true)"
+  MEM="$(cat /sys/module/snd_soc_tas2783_sdw/srcversion 2>/dev/null || true)"
+  DISK="$(modinfo -k "$(uname -r)" snd_soc_tas2783_sdw -F srcversion 2>/dev/null || true)"
+  if [ -d /sys/module/snd_soc_tas2783_sdw ] && [ -n "$DISK_VER" ] && [ "$MEM_VER" != "$DISK_VER" ]; then
+    bad "stereo channel assignment" "the patched module ($DISK_VER) is installed but the OLD one (${MEM_VER:-unversioned}) is still in memory.
+           Reboot, or reload the whole stack: sudo bash test-sdw-module-reload.sh"
+  elif [ -n "$MEM" ] && [ -n "$DISK" ] && [ "$MEM" != "$DISK" ]; then
     bad "stereo channel assignment" "the patched module is installed but the OLD one is still in memory
            (srcversion $MEM in memory vs $DISK on disk).
            Reboot, or reload the whole stack: sudo bash test-sdw-module-reload.sh"

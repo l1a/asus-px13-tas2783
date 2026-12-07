@@ -21,7 +21,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 UCM="${UCM_DIR:-/usr/share/alsa/ucm2}"
 DKMS_NAME=snd-soc-tas2783-sdw-px13
-DKMS_VER=1.2
+DKMS_VER=1.3
 KREL="$(uname -r)"
 MARKER="px13-audio-fix"
 
@@ -142,7 +142,22 @@ fi
 
 echo "==> 3/8 Activating the fixed module"
 NEED_REBOOT=0
+NEEDS_RELOAD=0
+DISK_VER=""
 if ! amixer -D "hw:$CARD" controls 2>/dev/null | grep -q 'Channel Playback'; then
+  NEEDS_RELOAD=1
+elif [ -d /sys/module/snd_soc_tas2783_sdw ]; then
+  MEM_VER="$(cat /sys/module/snd_soc_tas2783_sdw/version 2>/dev/null || true)"
+  DISK_VER="$(modinfo -k "$KREL" snd_soc_tas2783_sdw -F version 2>/dev/null || true)"
+  MEM_SRC="$(cat /sys/module/snd_soc_tas2783_sdw/srcversion 2>/dev/null || true)"
+  DISK_SRC="$(modinfo -k "$KREL" snd_soc_tas2783_sdw -F srcversion 2>/dev/null || true)"
+  if [ -n "$DISK_VER" ] && [ "$MEM_VER" != "$DISK_VER" ]; then
+    NEEDS_RELOAD=1
+  elif [ -n "$MEM_SRC" ] && [ -n "$DISK_SRC" ] && [ "$MEM_SRC" != "$DISK_SRC" ]; then
+    NEEDS_RELOAD=1
+  fi
+fi
+if [ "$NEEDS_RELOAD" = 1 ]; then
   [ "$SESSION_OK" = 1 ] && asuser systemctl --user stop wireplumber pipewire pipewire-pulse 2>/dev/null || true
   if root_run modprobe -r snd_soc_tas2783_sdw 2>/dev/null && root_run modprobe snd_soc_tas2783_sdw; then
     echo "    module reloaded live"
@@ -152,7 +167,7 @@ if ! amixer -D "hw:$CARD" controls 2>/dev/null | grep -q 'Channel Playback'; the
     echo "    could not reload live - REBOOT at the end"
   fi
 else
-  echo "    control already present (fixed module already loaded)"
+  echo "    fixed module already loaded (${DISK_VER:-current})"
 fi
 
 echo "==> 4/8 Validating the UCM parse (must list 'Speaker')"
