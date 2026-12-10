@@ -115,8 +115,8 @@ struct tas2783_prv {
 	struct sdca_function_data *sa_func_data;
 	/*
 	 * Last userspace mixer values written to the codec, re-applied after
-	 * every (re-)initialisation or system resume: the resume path drops
-	 * the regcache and replays SW_RESET + init_seq, which puts cluster
+	 * every (re-)initialisation: uninitialized re-attach drops the
+	 * regcache and replays SW_RESET + init_seq, which puts cluster
 	 * index 0x01 (Left) on every amp and resets digital volume / amp gain
 	 * to 0 dB / +21 dB while PipeWire still thinks its lower volume holds.
 	 */
@@ -749,9 +749,11 @@ static int tas2783_ch_put(struct snd_kcontrol *kcontrol,
 	return ret;
 }
 
-/* Re-apply what userspace asked for, after init or system resume reset it. */
+/* Re-apply what userspace asked for, after init reset it. */
 static void tas2783_restore_user_state(struct tas2783_prv *tas_dev)
 {
+	const u32 ch_reg = SDW_SDCA_CTL(1, TAS2783_SDCA_ENT_PPU21,
+					SDCA_CTL_UDMPU_CLUSTERINDEX, 0);
 	int ret;
 
 	guard(mutex)(&tas_dev->user_state_lock);
@@ -759,27 +761,32 @@ static void tas2783_restore_user_state(struct tas2783_prv *tas_dev)
 	if (tas_dev->user_dvc_set) {
 		ret = regmap_write(tas_dev->regmap, TAS2783_DVC_LVL,
 				   tas_dev->user_dvc);
-		if (ret)
+		if (ret) {
 			dev_warn(tas_dev->dev, "dvc restore failed: %d\n", ret);
+			regcache_drop_region(tas_dev->regmap, TAS2783_DVC_LVL,
+					     TAS2783_DVC_LVL);
+		}
 	}
 
 	if (tas_dev->user_amp_set) {
 		ret = regmap_write_bits(tas_dev->regmap, TAS2783_AMP_LEVEL,
 					TAS2783_AMP_LEVEL_MASK,
 					tas_dev->user_amp);
-		if (ret)
+		if (ret) {
 			dev_warn(tas_dev->dev, "amp level restore failed: %d\n",
 				 ret);
+			regcache_drop_region(tas_dev->regmap, TAS2783_AMP_LEVEL,
+					     TAS2783_AMP_LEVEL);
+		}
 	}
 
 	if (tas_dev->user_ch_set) {
-		ret = regmap_write(tas_dev->regmap,
-				   SDW_SDCA_CTL(1, TAS2783_SDCA_ENT_PPU21,
-						SDCA_CTL_UDMPU_CLUSTERINDEX, 0),
-				   tas_dev->user_ch);
-		if (ret)
+		ret = regmap_write(tas_dev->regmap, ch_reg, tas_dev->user_ch);
+		if (ret) {
 			dev_warn(tas_dev->dev, "channel restore failed: %d\n",
 				 ret);
+			regcache_drop_region(tas_dev->regmap, ch_reg, ch_reg);
+		}
 	}
 }
 
@@ -1338,28 +1345,8 @@ static s32 tas2783_sdca_dev_resume(struct device *dev)
 	return 0;
 }
 
-static s32 tas2783_sdca_dev_system_resume(struct device *dev)
-{
-	struct tas2783_prv *tas_dev = dev_get_drvdata(dev);
-	s32 ret;
-
-	ret = tas2783_sdca_dev_resume(dev);
-	if (ret)
-		return ret;
-
-	/*
-	 * Belt-and-suspenders: if the amp lost power during s2idle without
-	 * going through UNATTACHED -> tas_io_init(), the clean regcache would
-	 * skip DVC_LVL/AMP_LEVEL/CLUSTERINDEX and leave full gain in hardware.
-	 */
-	if (tas_dev->hw_init)
-		tas2783_restore_user_state(tas_dev);
-
-	return 0;
-}
-
 static const struct dev_pm_ops tas2783_sdca_pm = {
-	SYSTEM_SLEEP_PM_OPS(tas2783_sdca_dev_system_suspend, tas2783_sdca_dev_system_resume)
+	SYSTEM_SLEEP_PM_OPS(tas2783_sdca_dev_system_suspend, tas2783_sdca_dev_resume)
 	RUNTIME_PM_OPS(tas2783_sdca_dev_suspend, tas2783_sdca_dev_resume, NULL)
 };
 
@@ -1428,12 +1415,13 @@ static s32 tas_io_init(struct device *dev, struct sdw_slave *slave)
 	if (tas_dev->hw_init)
 		return 0;
 
+	pm_runtime_get_noresume(dev);
 	tas_dev->fw_dl_success = false;
 
 	ret = regmap_write(tas_dev->regmap, TAS2783_SW_RESET, 0x1);
 	if (ret) {
 		dev_err(dev, "sw reset failed, err=%d", ret);
-		return ret;
+		goto out;
 	}
 	usleep_range(2000, 2200);
 
@@ -1454,10 +1442,14 @@ static s32 tas_io_init(struct device *dev, struct sdw_slave *slave)
 			dev_err(tas_dev->dev,
 				"init writes failed, err=%d", ret);
 		} else {
-			tas_dev->hw_init = true;
 			tas2783_restore_user_state(tas_dev);
+			tas_dev->hw_init = true;
 		}
 	}
+
+out:
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
 
 	return ret;
 }
@@ -1671,9 +1663,9 @@ static void tas_sdw_remove(struct sdw_slave *peripheral)
 
 	pm_runtime_disable(tas_dev->dev);
 	tas_remove(tas_dev);
-	mutex_destroy(&tas_dev->user_state_lock);
 	mutex_destroy(&tas_dev->calib_lock);
 	mutex_destroy(&tas_dev->pde_lock);
+	mutex_destroy(&tas_dev->user_state_lock);
 	dev_set_drvdata(&peripheral->dev, NULL);
 }
 
@@ -1699,5 +1691,5 @@ module_sdw_driver(tas_sdw_driver);
 MODULE_IMPORT_NS("SND_SOC_SDCA");
 MODULE_AUTHOR("Texas Instruments Inc.");
 MODULE_DESCRIPTION("ASoC TAS2783 SoundWire Driver");
-MODULE_VERSION("1.3");
+MODULE_VERSION("1.4");
 MODULE_LICENSE("GPL");
