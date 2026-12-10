@@ -21,7 +21,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 UCM="${UCM_DIR:-/usr/share/alsa/ucm2}"
 DKMS_NAME=snd-soc-tas2783-sdw-px13
-DKMS_VER=1.3
+DKMS_VER=1.4
 KREL="$(uname -r)"
 MARKER="px13-audio-fix"
 
